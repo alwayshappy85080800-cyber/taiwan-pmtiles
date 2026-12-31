@@ -1,0 +1,76 @@
+name: Monthly Taiwan PMTiles Update
+
+on:
+  schedule:
+    - cron: '0 18 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-taiwan-map:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pmtiles CLI
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download -R protomaps/go-pmtiles --pattern '*Linux_x86_64.tar.gz' -O go-pmtiles.tar.gz
+          tar -xzf go-pmtiles.tar.gz
+          sudo mv pmtiles /usr/local/bin/
+
+      - name: Check latest Protomaps build and extract Taiwan
+        run: |
+          LATEST_KEY=$(curl -fsSL https://build-metadata.protomaps.dev/builds.json | jq -r '.[-1].key')
+          VERSION="${LATEST_KEY%.pmtiles}"
+          BUILD_URL="https://build.protomaps.com/${LATEST_KEY}"
+          echo "Latest Protomaps build: ${VERSION} (${BUILD_URL})"
+
+          if [ -f manifest.json ] && [ "$(jq -r '.version' manifest.json)" = "${VERSION}" ]; then
+            echo "Already up to date."
+            echo "UPDATED=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          pmtiles extract "${BUILD_URL}" taiwan.pmtiles \
+            --bbox=119.3,21.8,122.1,25.4 \
+            --maxzoom=14
+
+          SHA256=$(sha256sum taiwan.pmtiles | awk '{print $1}')
+          SIZE=$(stat -c%s taiwan.pmtiles)
+
+          jq -n \
+            --arg version "${VERSION}" \
+            --argjson size "${SIZE}" \
+            --arg sha256 "${SHA256}" \
+            '{version: $version, sizeBytes: $size, sha256: $sha256, fileName: "taiwan.pmtiles"}' \
+            > manifest.json
+
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "UPDATED=true" >> "$GITHUB_ENV"
+
+      - name: Publish to fixed latest Release
+        if: env.UPDATED == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest taiwan.pmtiles manifest.json --clobber
+            gh release edit latest --notes "Taiwan PMTiles build ${VERSION}"
+          else
+            gh release create latest taiwan.pmtiles manifest.json \
+              --title "Taiwan Offline Map (Latest)" \
+              --notes "Taiwan PMTiles build ${VERSION}"
+          fi
+
+      - name: Commit manifest.json
+        if: env.UPDATED == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add manifest.json
+          git commit -m "chore: update Taiwan map manifest to ${VERSION}"
+          git push
